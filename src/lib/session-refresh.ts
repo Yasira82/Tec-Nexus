@@ -43,7 +43,11 @@ export const REFRESH_MAX_AGE = 60 * 60 * 24 * 7;
 export const refreshesOn = (pathname: string): boolean =>
   pathname.startsWith('/api/bff/') || pathname === '/api/auth/me';
 
-export interface Rotated { token: string; refreshToken: string | null }
+/** The account auth-service signed the new tokens for. A refresh can MOVE a session from
+ *  a duplicate account to the oldest one (auth.service.ts refreshTokens), so this may
+ *  differ from the account the cookies were issued for. */
+export interface RotatedUser { id: string; piUsername?: string }
+export interface Rotated { token: string; refreshToken: string; user?: RotatedUser }
 export type RefreshOutcome = Rotated | 'rejected' | 'unavailable';
 
 /** True when the access token is expired or about to be. A token that does not verify
@@ -89,8 +93,16 @@ export function refreshAtGateway(
       const data  = await res.json().catch(() => ({})) as Record<string, any>;
       const token = data.token ?? data.accessToken ?? data.data?.token ?? data.data?.accessToken ?? null;
       if (typeof token !== 'string' || !token) return 'unavailable';
+      // Refresh tokens are single-use: a 200 has already spent the old one. An answer
+      // without a new one is not a rotation (auth-service always sends both), so it is
+      // treated as an outage rather than a success that strands the spent cookie.
       const next = data.refreshToken ?? data.data?.refreshToken ?? null;
-      return { token, refreshToken: typeof next === 'string' && next ? next : null };
+      if (typeof next !== 'string' || !next) return 'unavailable';
+      const u = (data.user ?? data.data?.user) as Record<string, unknown> | undefined;
+      const user: RotatedUser | undefined = u && typeof u.id === 'string' && u.id
+        ? { id: u.id, ...(typeof u.piUsername === 'string' ? { piUsername: u.piUsername } : {}) }
+        : undefined;
+      return user ? { token, refreshToken: next, user } : { token, refreshToken: next };
     } catch {
       return 'unavailable';
     }
@@ -130,11 +142,27 @@ export function writeRotated(
   cookies.set(ACCESS_COOKIE, rotated.token, session);
   for (const name of ['tec_user', 'tec_csrf'] as const) {
     const raw   = read(name);
-    const value = name === 'tec_user' ? onceEncoded(raw) : raw;
+    const value = name === 'tec_user' ? userCookieAfter(raw, rotated.user) : raw;
     if (value) cookies.set(name, value, session);
   }
-  if (rotated.refreshToken) {
-    cookies.set(REFRESH_COOKIE, rotated.refreshToken, { ...base, httpOnly: true, maxAge: REFRESH_MAX_AGE });
+  cookies.set(REFRESH_COOKIE, rotated.refreshToken, { ...base, httpOnly: true, maxAge: REFRESH_MAX_AGE });
+}
+
+/**
+ * `tec_user` after a rotation. When auth-service moved the session to another account,
+ * the cookie's `id` follows it (and `piUsername` when sent), so getUserId() and
+ * /api/auth/me read the account the new token is for; every other field is kept. A
+ * cookie that has lapsed stays lapsed, and one that does not parse is re-issued as is.
+ */
+export function userCookieAfter(raw: string | undefined, user: RotatedUser | undefined): string | undefined {
+  const value = onceEncoded(raw);
+  if (!value || !user) return value;
+  try {
+    const current = JSON.parse(value) as Record<string, unknown>;
+    if (!current || typeof current !== 'object' || current.id === user.id) return value;
+    return JSON.stringify({ ...current, id: user.id, ...(user.piUsername ? { piUsername: user.piUsername } : {}) });
+  } catch {
+    return value;
   }
 }
 

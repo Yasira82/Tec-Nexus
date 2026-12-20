@@ -45,6 +45,28 @@ describe('middleware refreshes an expired session on a BFF call', () => {
     expect(res.headers.get('x-middleware-request-cookie') ?? '').toContain('tec_access_token=new-access');
   });
 
+  it('a refresh that moved the session to the oldest account rewrites tec_user for this response AND this request', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      token: 'new-access', refreshToken: 'new-refresh', user: { id: 'u-oldest', piUsername: 'pat' },
+    }))));
+    const { middleware } = await import('../middleware');
+    const res = await middleware(request('/api/auth/me', {
+      tec_access_token: await expired(), tec_refresh_token: 'old-refresh',
+      tec_user: JSON.stringify({ id: 'u-dup', piUsername: 'pat' }), tec_csrf: 'c',
+    }));
+    const userSet = setCookies(res).find((l) => l.startsWith('tec_user=')) ?? '';
+    expect(JSON.parse(decodeURIComponent(userSet.split(';')[0]!.slice('tec_user='.length))).id).toBe('u-oldest');
+    // /api/auth/me in this same request reads the new id
+    expect(decodeURIComponent(res.headers.get('x-middleware-request-cookie') ?? '')).toContain('"id":"u-oldest"');
+  });
+
+  it('a 200 without a new refresh token changes nothing (the request goes on as it came)', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ token: 'new-access' }))));
+    const { middleware } = await import('../middleware');
+    const res = await middleware(request('/api/bff/items', { tec_access_token: await expired(), tec_refresh_token: 'old-refresh' }));
+    expect(setCookies(res).join('\n')).not.toMatch(/tec_access_token=|tec_refresh_token=/);
+  });
+
   it('a first rejection never drops the refresh cookie: it may be a lost race (P1, #67)', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 401 })));
     const { middleware } = await import('../middleware');

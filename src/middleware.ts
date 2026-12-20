@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { cookieDomainFor } from '@/lib/cookie-domain';
 import {
-  ACCESS_COOKIE, REFRESH_COOKIE, refreshesOn, needsRefresh, refreshAtGateway, writeRotated,
+  ACCESS_COOKIE, REFRESH_COOKIE, refreshesOn, needsRefresh, refreshAtGateway, writeRotated, userCookieAfter,
   REJECTED_COOKIE, isMarkedRejected, markRejected, clearRejected,
 } from '@/lib/session-refresh';
 
@@ -88,7 +88,10 @@ async function refreshSessionIfNeeded(req: NextRequest): Promise<NextResponse> {
   }
   // The route reads the token from the request cookies: hand it the new one.
   req.cookies.set(ACCESS_COOKIE, out.token);
-  if (out.refreshToken) req.cookies.set(REFRESH_COOKIE, out.refreshToken);
+  req.cookies.set(REFRESH_COOKIE, out.refreshToken);
+  // …and the account it is for, when the refresh moved the session (a duplicate → oldest).
+  const user = userCookieAfter(req.cookies.get('tec_user')?.value, out.user);
+  if (user) req.cookies.set('tec_user', user);
   const res = NextResponse.next({ request: { headers: req.headers } });
   const domain = cookieDomainFor(
     req.nextUrl.hostname,
