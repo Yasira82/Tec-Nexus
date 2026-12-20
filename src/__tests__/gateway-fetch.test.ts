@@ -47,6 +47,70 @@ describe('gatewayFetch', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  // The headers arrive at once, the body never finishes (until the call is aborted).
+  const stallingBodyFetch = () =>
+    vi.fn((_: unknown, init?: RequestInit) => Promise.resolve(new Response(new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode('{"a":'));
+        init?.signal?.addEventListener('abort', () => c.error(init.signal!.reason));
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } })));
+
+  it('gives up on a gateway that sends the headers and then stalls the body', async () => {
+    vi.stubGlobal('fetch', stallingBodyFetch());
+    const t0 = Date.now();
+    const err = await gatewayFetch('https://gw.test/api/payment/approve', {}, 40).catch((e) => e);
+    expect(isGatewayTimeout(err)).toBe(true);
+    expect(Date.now() - t0).toBeLessThan(1_000);
+  });
+
+  it("a stalled body never reads as an empty success through the callers' .catch(() => ({}))", async () => {
+    vi.stubGlobal('fetch', stallingBodyFetch());
+    // The routes' shape: res.json().catch(() => ({})) inside try / catch -> 503.
+    const route = async () => {
+      try {
+        const res = await gatewayFetch('https://gw.test/api/payment/approve', {}, 40);
+        const data = await res.json().catch(() => ({}));
+        return { status: res.status, data };
+      } catch { return { status: 503, data: { error: 'Service unavailable' } }; }
+    };
+    expect(await Promise.race([route(), new Promise((r) => setTimeout(() => r('hung'), 1_000))]))
+      .toEqual({ status: 503, data: { error: 'Service unavailable' } });
+  });
+
+  it('hands back the whole body, status and headers of an answer that completes', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{"ok":true}', {
+      status: 402, statusText: 'Payment Required', headers: { 'x-trace': 't1' },
+    })));
+    const res = await gatewayFetch('https://gw.test/api/x', {}, 40);
+    expect(res.status).toBe(402);
+    expect(res.statusText).toBe('Payment Required');
+    expect(res.headers.get('x-trace')).toBe('t1');
+    expect(await res.json()).toEqual({ ok: true });
+  });
+
+  it('handles an answer with no body (204)', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 204 })));
+    const res = await gatewayFetch('https://gw.test/api/x', {}, 40);
+    expect(res.status).toBe(204);
+    expect(await res.text()).toBe('');
+  });
+
+  it('clears the deadline once the body is read — nothing fires later', async () => {
+    vi.useFakeTimers();
+    try {
+      let aborted = false;
+      vi.stubGlobal('fetch', vi.fn(async (_: unknown, init?: RequestInit) => {
+        init?.signal?.addEventListener('abort', () => { aborted = true; });
+        return new Response('{}');
+      }));
+      await gatewayFetch('https://gw.test/api/x', {}, 1_000);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(aborted).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('passes the request through unchanged otherwise', async () => {
     const f = vi.fn(async (_url: string | URL, _init?: RequestInit) => new Response('{}', { status: 201 }));
     vi.stubGlobal('fetch', f);

@@ -11,6 +11,15 @@
  * Same signature and result as `fetch`. A caller's own `signal`, if any, still
  * works — whichever fires first aborts. A timeout rejects with a DOMException
  * named `TimeoutError`; `isGatewayTimeout()` tells it apart.
+ *
+ * The deadline covers the WHOLE call — the headers and the body. `fetch` resolves
+ * as soon as the headers arrive; the body is read later, by `res.json()`. The first
+ * version cleared its timer at the headers, so a gateway that sent them and then
+ * stalled the body hung the route anyway — and every caller reads the body with
+ * `.catch(() => ({}))`, so even a late abort there would have looked like an empty
+ * success. So the body is read here, inside the deadline: a stall rejects THIS
+ * promise, and the route's own `catch` turns it into a 5xx as before. Gateway
+ * answers are small JSON; nothing in the fleet streams one.
  */
 //
 // The deadline sits just PAST the gateway's own: the gateway answers 504 after
@@ -25,7 +34,10 @@ export const GATEWAY_AI_TIMEOUT_MS = 90_000;
 const deadlineFor = (input: string | URL): number =>
   /\/ai\//.test(String(input)) ? GATEWAY_AI_TIMEOUT_MS : GATEWAY_TIMEOUT_MS;
 
-export function gatewayFetch(
+// Statuses whose Response must have no body (the Response constructor throws otherwise).
+const NULL_BODY = new Set([101, 204, 205, 304]);
+
+export async function gatewayFetch(
   input: string | URL,
   init: RequestInit = {},
   timeoutMs: number = deadlineFor(input),
@@ -38,7 +50,17 @@ export function gatewayFetch(
     timeoutMs,
   );
   const signal = init.signal ? AbortSignal.any([init.signal, deadline.signal]) : deadline.signal;
-  return fetch(input, { ...init, signal }).finally(() => clearTimeout(timer));
+  try {
+    const res = await fetch(input, { ...init, signal });
+    // Nothing to read (a 204, or a stand-in without a stream): hand it back as is.
+    if (!res.body || NULL_BODY.has(res.status)) return res;
+    // Read the body while the deadline still runs (see above), then hand the caller
+    // a Response it can read as usual.
+    const body = await res.arrayBuffer();
+    return new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export const isGatewayTimeout = (err: unknown): boolean =>
