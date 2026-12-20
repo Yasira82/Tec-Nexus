@@ -64,6 +64,56 @@ describe('refreshAtGateway', () => {
   });
 });
 
+describe('refreshAtGateway: what counts as a rotation (GPT review, Tec-Insure #62)', () => {
+  it('a 200 without a new refresh token is NOT a rotation: the old one is already spent', async () => {
+    for (const body of [{ token: 'a' }, { token: 'a', refreshToken: '' }, { token: 'a', refreshToken: null }, { token: 'a', refreshToken: 7 }]) {
+      _resetInflight();
+      const f = vi.fn(async () => ok(body));
+      expect(await refreshAtGateway('r-m', 'https://gw.test', f as unknown as typeof fetch)).toBe('unavailable');
+    }
+  });
+
+  it('carries the account auth-service signed the new tokens for (a duplicate moves to the oldest)', async () => {
+    const f = vi.fn(async () => ok({ token: 'a', refreshToken: 'b', user: { id: 'u-oldest', piUsername: 'pat' } }));
+    expect(await refreshAtGateway('r-u', 'https://gw.test', f as unknown as typeof fetch))
+      .toEqual({ token: 'a', refreshToken: 'b', user: { id: 'u-oldest', piUsername: 'pat' } });
+  });
+
+  it('a user without a string id is ignored, never half-applied', async () => {
+    const f = vi.fn(async () => ok({ token: 'a', refreshToken: 'b', user: { piUsername: 'pat' } }));
+    expect(await refreshAtGateway('r-v', 'https://gw.test', f as unknown as typeof fetch)).toEqual({ token: 'a', refreshToken: 'b' });
+  });
+});
+
+describe('tec_user follows the account the new tokens are for', () => {
+  const jar = () => {
+    const set = vi.fn();
+    return { set, value: (name: string) => set.mock.calls.find((c) => c[0] === name)?.[1] as string | undefined };
+  };
+  const stored = JSON.stringify({ id: 'u-dup', piUsername: 'pat', piId: 'pi-1' });
+
+  it('a refresh that moved a duplicate to the oldest account rewrites the id, keeps the rest', () => {
+    const c = jar();
+    writeRotated(c, { token: 'a', refreshToken: 'r', user: { id: 'u-oldest', piUsername: 'pat' } }, undefined, () => stored);
+    expect(JSON.parse(c.value('tec_user')!)).toEqual({ id: 'u-oldest', piUsername: 'pat', piId: 'pi-1' });
+  });
+
+  it('the same account, or no user in the answer, re-issues tec_user unchanged', () => {
+    const c1 = jar();
+    writeRotated(c1, { token: 'a', refreshToken: 'r', user: { id: 'u-dup' } }, undefined, () => stored);
+    expect(c1.value('tec_user')).toBe(stored);
+    const c2 = jar();
+    writeRotated(c2, { token: 'a', refreshToken: 'r' }, undefined, () => stored);
+    expect(c2.value('tec_user')).toBe(stored);
+  });
+
+  it('a lapsed tec_user stays lapsed: the refresh never invents one', () => {
+    const c = jar();
+    writeRotated(c, { token: 'a', refreshToken: 'r', user: { id: 'u-oldest' } }, undefined, () => undefined);
+    expect(c.value('tec_user')).toBeUndefined();
+  });
+});
+
 describe('cookies', () => {
   const jar = () => {
     const set = vi.fn();
