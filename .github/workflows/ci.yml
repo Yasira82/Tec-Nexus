@@ -78,6 +78,45 @@ jobs:
             echo "::error::CSRF must be enforced ONLY in middleware (P2). Remove route-level CSRF checks — they 403 legit Pi-Browser payments. (KB C-12 §11)"
             violations=1
           fi
+          # Taken from Tec-Analytics' ci.yml (template #73), so making ci.yml shared removes them from no app.
+          # ── C-76 / ADR-007: every Mode-2 buy handler must guard ─────────
+          # Any component/page triggering createU2APayment() must check
+          # isHubNavigation() first (pi-test diagnostic harness is exempt).
+          handlers=$(grep -rlE 'createU2APayment\(' src/app src/components --include=*.tsx 2>/dev/null | grep -v '/pi-test/' || true)
+          for f in $handlers; do
+            if ! grep -qE 'isHubNavigation' "$f"; then
+              echo "::error::ADR-007 (C-76): $f triggers a Mode-2 Pi payment without isHubNavigation() guard"
+              violations=1
+            fi
+          done
+          # ── NEW-A: internal gateway URL must never reach the client bundle ──
+          # No NEXT_PUBLIC_* gateway var and no Railway host literal anywhere in
+          # src — the gateway is addressed server-side only (API_GATEWAY_URL).
+          if grep -rn 'NEXT_PUBLIC_API_GATEWAY_URL' src | grep -vE '__tests__|\.test\.'; then
+            echo "::error::NEW-A: NEXT_PUBLIC_API_GATEWAY_URL leaks the internal gateway URL into the client bundle. Use server-only API_GATEWAY_URL in BFF routes."
+            violations=1
+          fi
+          if grep -rniE '[a-z0-9-]+\.up\.railway\.app' src | grep -vE '__tests__|\.test\.'; then
+            echo "::error::NEW-A: hardcoded Railway host in src — internal URLs must come from server-only env, never literals in code."
+            violations=1
+          fi
+          # ── C-105 §6: merchant isolation — identity from session, NOT input ──
+          # Analytics BFF routes must derive merchant/user identity from the
+          # tec_user session cookie, never from a query param or request body.
+          if grep -rnE "searchParams\.get\(['\"](merchant|user)_?[iI]d|body\.(merchantId|userId|merchant_id|user_id)" src/app/api/bff/analytics 2>/dev/null; then
+            echo "::error::C-105 §6: analytics BFF must derive merchantId from the tec_user session cookie — never from a query param or request body (cross-merchant leak / P6)."
+            violations=1
+          fi
+          # Payment source: APP_SOURCE must be set (not the template default 'app') on a real app.
+          # An unset slug -> payment recorded as source='app' -> approve uses the default Pi key ->
+          # Pi 404 payment_not_found in Mode-2 (the July 2026 System incident, KB C-12 §11).
+          # Taken from Tec-Brookfield's ci.yml, so making ci.yml shared removes it from no app.
+          if grep -q '"name": "tec-domain-template"' package.json; then
+            echo "app-source check skipped (this IS the template)"
+          elif grep -qE "APP_SOURCE = 'app'" src/lib/app-source.ts 2>/dev/null; then
+            echo "::error::Set APP_SOURCE in src/lib/app-source.ts to your app slug (still 'app'). Mode-2 approve will fail with Pi 404 + set PI_API_KEY_<SOURCE> on payment-service. (KB C-12 §11)"
+            violations=1
+          fi
           [ "$violations" -eq 0 ] && echo "payment contract policy OK" || exit 1
 
       # App Excellence Standard (KB audits/APP_EXPANSION_ARCHITECTURE_2026-10-11.md §2).
@@ -88,7 +127,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'npm'
 
       - name: Install

@@ -80,3 +80,62 @@ describe("this app's flat route", () => {
     expect(readProState(env({ plan: 'PRO', isActive: true, current_period_end: IN_10_DAYS }), NOW).daysRemaining).toBe(10);
   });
 });
+
+describe('missing or malformed expiry data reads FREE (GPT review, Tec-Epic #68)', () => {
+  // commerce's getStatus ALWAYS sends `isExpired` (a boolean) and the
+  // `current_period_end` key (an ISO date, or null for an open-ended Pro —
+  // subscription.service.ts livePaid treats null as live). Anything else is a body
+  // nobody sends, so it must not unlock Pro.
+  const live = { plan: 'PRO', status: 'ACTIVE', isActive: true, isExpired: false, current_period_end: IN_10_DAYS };
+  const without = (k: string) => { const o: Record<string, unknown> = { ...live }; delete o[k]; return o; };
+
+  it('a live Pro with every field is still Pro', () => {
+    expect(readProState(env(live), NOW).pro).toBe(true);
+  });
+
+  it('an open-ended Pro (end is null, as commerce sends it) is Pro', () => {
+    expect(readProState(env({ ...live, current_period_end: null }), NOW).pro).toBe(true);
+    expect(readProState({ pro: true, plan: 'PRO', isExpired: false, currentPeriodEnd: null }, NOW).pro).toBe(true);
+  });
+
+  it('no isExpired, or one that is not exactly false → FREE', () => {
+    expect(readProState(env(without('isExpired')), NOW).pro).toBe(false);
+    for (const bad of [null, 'false', 0, undefined]) {
+      expect(readProState(env({ ...live, isExpired: bad }), NOW).pro).toBe(false);
+    }
+  });
+
+  it('no period end key at all → FREE', () => {
+    expect(readProState(env(without('current_period_end')), NOW).pro).toBe(false);
+    expect(readProState(env({ plan: 'PRO', isActive: true }), NOW).pro).toBe(false);
+    expect(readProState({ pro: true, plan: 'PRO', isExpired: false }, NOW).pro).toBe(false);
+  });
+
+  it('a period end that is not an ISO string → FREE', () => {
+    for (const bad of [Date.parse(IN_10_DAYS), 'soon', '', {}, true]) {
+      expect(readProState(env({ ...live, current_period_end: bad }), NOW).pro).toBe(false);
+    }
+  });
+
+  it('a future date JavaScript can parse but that is not ISO 8601 → FREE (GPT review, #74)', () => {
+    for (const bad of ['Dec 31, 2027', 'Fri, 31 Dec 2027 00:00:00 GMT', '2027-12-31', '2027/12/31 10:00', '2027-12-31 10:00:00', '2027-12-31T10:00:00']) {
+      expect(new Date(bad).getTime()).toBeGreaterThan(NOW);           // the trap: it parses
+      expect(readProState(env({ ...live, current_period_end: bad }), NOW).pro).toBe(false);
+      expect(readProState({ pro: true, plan: 'PRO', isExpired: false, currentPeriodEnd: bad }, NOW).pro).toBe(false);
+    }
+  });
+
+  it('the ISO forms commerce and the route send are read (Z, offset, with or without ms)', () => {
+    for (const ok of ['2026-11-24T12:00:00.000Z', '2026-11-24T12:00:00Z', '2026-11-24T14:00:00+02:00', '2028-02-29T10:00:00Z', '2026-12-31T23:59:59.999Z']) {
+      expect(readProState(env({ ...live, current_period_end: ok }), NOW).pro).toBe(true);
+    }
+  });
+
+  it('an ISO-shaped string that is not a real moment → FREE', () => {
+    for (const bad of ['2027-13-40T99:99:99Z', '2027-02-30T10:00:00Z', '2027-04-31T10:00:00Z',
+      '2027-02-29T10:00:00Z', '2027-06-15T24:00:00Z', '2027-06-15T10:60:00Z', '2027-06-15T10:00:60Z',
+      '2027-06-15T10:00:00+24:00', '2027-06-15T10:00:00+02:60']) {
+      expect(readProState(env({ ...live, current_period_end: bad }), NOW).pro).toBe(false);
+    }
+  });
+});
