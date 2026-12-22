@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { ownerFromSession } from '@/lib/nexus/server';
+import { signedOwner } from '@/lib/nexus/server';
 import { viewHandshake } from '@/lib/nexus/handshake';
 import { isE2eMode, e2eStub } from '@/lib/server/e2e-mode';
 
@@ -8,6 +8,6 @@ import { isE2eMode, e2eStub } from '@/lib/server/e2e-mode';
 export async function GET(req: NextRequest, ctx: { params: Promise<{ code: string }> }) {
   if (isE2eMode()) return e2eStub(200, { handshake: null });
   const { code } = await ctx.params;
-  const r = await viewHandshake(code, ownerFromSession(req));
+  const r = await viewHandshake(code, await signedOwner(req.cookies));
   return NextResponse.json({ ok: r.ok, handshake: r.data, error: r.error }, { status: r.ok ? 200 : r.status });
 }
