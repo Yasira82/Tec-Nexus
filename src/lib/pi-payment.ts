@@ -30,8 +30,7 @@ export interface PaymentResult {
 }
 
 // Nexus slug — payment-service resolves PI_API_KEY_NEXUS.
-const APP_SOURCE = 'nexus';
-
+import { APP_SOURCE } from './app-source';
 import { hubPaymentOrigin, isHubReferrer } from '@/lib/pi-network';
 import { piSession } from '@/lib/pi/pi-session';
 import { PiRuntime } from '@/lib/pi/PiRuntime';
