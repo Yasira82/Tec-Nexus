@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { ownerFromSession, userIdFromSession, startRun, listRuns } from '@/lib/nexus/server';
+import { signedOwner, startRun, listRuns } from '@/lib/nexus/server';
 import { isE2eMode, e2eStub } from '@/lib/server/e2e-mode';
 
 // GET /api/bff/nexus/runs?template=<id> — the caller's OWN runs (P6), optionally
@@ -7,10 +7,10 @@ import { isE2eMode, e2eStub } from '@/lib/server/e2e-mode';
 // (e.g. after a payment round-trip) so a run is never lost / restarted from scratch.
 export async function GET(req: NextRequest) {
   if (isE2eMode()) return e2eStub(200, { runs: [] });
-  const owner = ownerFromSession(req);
-  if (!owner) return NextResponse.json({ ok: false, runs: [], error: 'sign in required' }, { status: 401 });
+  const who = await signedOwner(req.cookies);
+  if (!who) return NextResponse.json({ ok: false, runs: [], error: 'sign in required' }, { status: 401 });
   const template = req.nextUrl.searchParams.get('template');
-  const all = await listRuns(owner);
+  const all = await listRuns(who);
   const runs = template ? all.filter((r) => r.template_id === template) : all;
   return NextResponse.json({ ok: true, runs });
 }
@@ -18,8 +18,8 @@ export async function GET(req: NextRequest) {
 // POST /api/bff/nexus/runs — start a Workflow Run for a governed template.
 //
 // TWO KINDS OF INPUT, and the difference is the whole security story:
-//   · IDENTITY (`owner`, `userId`) is resolved SERVER-SIDE from the session cookie
-//     and never read from the body (P6). Both halves come from the same cookie, so
+//   · IDENTITY (`owner`, `userId`) is resolved SERVER-SIDE from the signed session
+//     and never read from the body (P6). Both halves come from the same token, so
 //     a run's username and auth id can never belong to two different people.
 //   · PARAMETERS (`input`: which products, which listing) DO come from the caller —
 //     they say what to buy, not who is buying. The owning service validates them:
@@ -35,14 +35,14 @@ export async function POST(req: NextRequest) {
   const templateId = typeof body.templateId === 'string' ? body.templateId.trim() : '';
   if (!templateId) return NextResponse.json({ ok: false, error: 'templateId required' }, { status: 400 });
 
-  const owner = ownerFromSession(req);
-  if (!owner) return NextResponse.json({ ok: false, error: 'sign in required' }, { status: 401 });
+  const who = await signedOwner(req.cookies);
+  if (!who) return NextResponse.json({ ok: false, error: 'sign in required' }, { status: 401 });
 
   const input =
     body.input && typeof body.input === 'object' && !Array.isArray(body.input)
       ? (body.input as Record<string, unknown>)
       : null;
 
-  const r = await startRun(owner, templateId, userIdFromSession(req), input);
+  const r = await startRun(who, templateId, input);
   return NextResponse.json({ ok: r.ok, run: r.run, error: r.error }, { status: r.ok ? 200 : r.status });
 }

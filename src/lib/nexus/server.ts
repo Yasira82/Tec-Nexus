@@ -1,16 +1,17 @@
-import type { NextRequest } from 'next/server';
 import { gatewayFetch } from '@/lib/gateway-fetch';
+import { gatewayCredentials, verifiedSession, type VerifiedSession } from '@/lib/auth/verified-session';
 
 // Server-only access to the Nexus Workflow Run Engine (identity-service) via the
-// gateway with the inter-service key. Runs are owner-scoped: `owner` is derived from
-// the `tec_user` session cookie server-side — NEVER the request body (P6). NEW-A: the
+// gateway with the inter-service key. Runs are owner-scoped: `owner` is the
+// Pi username of the signed session token — NEVER the request body (P6). NEW-A: the
 // gateway URL is server-only (API_GATEWAY_URL) — never shipped to the client.
 const GW = process.env.API_GATEWAY_URL ?? '';
 
-const gwHeaders = () => ({
+// A run is one person's: their token, so the engine checks the owner itself. The catalog is public: the internal key.
+const gwHeaders = (who: VerifiedSession | null = null) => ({
   'Content-Type': 'application/json',
   'x-request-id': crypto.randomUUID(),
-  ...(process.env.INTERNAL_SECRET && { 'x-internal-key': process.env.INTERNAL_SECRET }),
+  ...gatewayCredentials(who),
 });
 
 export type RunStatus =
@@ -29,43 +30,19 @@ export interface WorkflowRun {
 
 export interface RunResult { ok: boolean; run: WorkflowRun | null; status: number; error?: string }
 
-/** The `tec_user` session cookie, parsed. Server-side only. */
-function sessionUser(req: NextRequest): Record<string, unknown> | null {
-  try {
-    const raw = req.cookies.get('tec_user')?.value ?? '';
-    if (!raw) return null;
-    try { return JSON.parse(raw); } catch { return JSON.parse(decodeURIComponent(raw)); }
-  } catch { return null; }
+/** A session that has the Pi username the engine keys runs on. */
+export type Signed = VerifiedSession & { username: string };
+
+/** The person whose runs these are, or null: nobody signed in, or a token with no Pi username. */
+export async function signedOwner(jar: Parameters<typeof verifiedSession>[0]): Promise<Signed | null> {
+  const who = await verifiedSession(jar);
+  return who?.username ? { ...who, username: who.username } : null;
 }
 
-/** Owner from the `tec_user` session cookie (P6 — never from the body). */
-export function ownerFromSession(req: NextRequest): string | null {
-  const u = sessionUser(req);
-  const owner = (u?.piUsername ?? u?.username) as string | undefined;
-  return owner && owner.trim() ? owner : null;
-}
-
-/**
- * The AUTH user id from the same session cookie — NOT from the body (P6).
- *
- * The engine records it on the run at start, because steps that call a service
- * keyed on the auth user (commerce Subscription, for one) cannot be run from a Pi
- * username alone. Reading it here, from the same cookie as `owner`, is what keeps
- * the two halves of one identity from ever disagreeing: a run's `user_id` is the
- * id of the session that authorised it, resolved once, at the moment of consent.
- *
- * Absent → the run still starts; its user-keyed steps fail closed with a reason.
- */
-export function userIdFromSession(req: NextRequest): string | null {
-  const u = sessionUser(req);
-  const id = (u?.id ?? u?.userId) as string | undefined;
-  return id && id.trim() ? id : null;
-}
-
-async function call(path: string, init: RequestInit): Promise<RunResult> {
+async function call(who: Signed, path: string, init: RequestInit): Promise<RunResult> {
   if (!GW) return { ok: false, run: null, status: 503, error: 'unavailable' };
   try {
-    const res  = await gatewayFetch(`${GW}${path}`, { ...init, headers: gwHeaders(), cache: 'no-store' });
+    const res  = await gatewayFetch(`${GW}${path}`, { ...init, headers: gwHeaders(who), cache: 'no-store' });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) return { ok: false, run: null, status: res.status, error: body?.message ?? 'error' };
     return { ok: true, run: (body?.data?.run ?? null) as WorkflowRun | null, status: 200 };
@@ -75,11 +52,11 @@ async function call(path: string, init: RequestInit): Promise<RunResult> {
 }
 
 /** The caller's OWN runs (newest first) — used to RESTORE an active run on return. */
-export async function listRuns(owner: string): Promise<WorkflowRun[]> {
+export async function listRuns(who: Signed): Promise<WorkflowRun[]> {
   if (!GW) return [];
   try {
-    const res = await gatewayFetch(`${GW}/api/identity/nexus/runs/${encodeURIComponent(owner)}`, {
-      headers: gwHeaders(), cache: 'no-store',
+    const res = await gatewayFetch(`${GW}/api/identity/nexus/runs/${encodeURIComponent(who.username)}`, {
+      headers: gwHeaders(who), cache: 'no-store',
     });
     if (!res.ok) return [];
     const body = await res.json().catch(() => ({}));
@@ -93,21 +70,16 @@ export async function listRuns(owner: string): Promise<WorkflowRun[]> {
 /**
  * Start a run.
  *
- * `owner` and `userId` are the SAME session resolved server-side (P6). `input` is
- * the workflow's parameters — which products, which listing — and it IS supplied by
- * the caller, because it says what to buy, not who is buying. The owning service
- * validates it: commerce checks the products exist, are ACTIVE and in stock; asset
- * checks the listing is live. Identity is never taken from it.
+ * `owner` and `userId` are the two names of ONE signed session, so a run's username and
+ * auth id can never belong to two different people (P6). `input` is the workflow's
+ * parameters — which products, which listing — and it IS supplied by the caller, because it
+ * says what to buy, not who is buying. The owning service validates it: commerce checks the
+ * products exist, are ACTIVE and in stock; asset checks the listing is live.
  */
-export const startRun = (
-  owner: string,
-  templateId: string,
-  userId?: string | null,
-  input?: Record<string, unknown> | null,
-) =>
-  call('/api/identity/nexus/runs', {
+export const startRun = (who: Signed, templateId: string, input?: Record<string, unknown> | null) =>
+  call(who, '/api/identity/nexus/runs', {
     method: 'POST',
-    body: JSON.stringify({ owner, templateId, ...(userId ? { userId } : {}), ...(input ? { input } : {}) }),
+    body: JSON.stringify({ owner: who.username, templateId, userId: who.id, ...(input ? { input } : {}) }),
   });
 
 /**
@@ -143,11 +115,11 @@ export interface EngineTemplateDto {
   steps: { idx: number; service: string; action: string; isPayment: boolean; executable: boolean; needs: string | null }[];
 }
 
-export const getRun = (owner: string, runId: string) =>
-  call(`/api/identity/nexus/run/${encodeURIComponent(owner)}/${encodeURIComponent(runId)}`, { method: 'GET' });
+export const getRun = (who: Signed, runId: string) =>
+  call(who, `/api/identity/nexus/run/${encodeURIComponent(who.username)}/${encodeURIComponent(runId)}`, { method: 'GET' });
 
-export const advanceRun = (owner: string, runId: string) =>
-  call(`/api/identity/nexus/run/${encodeURIComponent(runId)}/advance`, { method: 'POST', body: JSON.stringify({ owner }) });
+export const advanceRun = (who: Signed, runId: string) =>
+  call(who, `/api/identity/nexus/run/${encodeURIComponent(runId)}/advance`, { method: 'POST', body: JSON.stringify({ owner: who.username }) });
 
-export const failRun = (owner: string, runId: string, reason?: string) =>
-  call(`/api/identity/nexus/run/${encodeURIComponent(runId)}/fail`, { method: 'POST', body: JSON.stringify({ owner, reason }) });
+export const failRun = (who: Signed, runId: string, reason?: string) =>
+  call(who, `/api/identity/nexus/run/${encodeURIComponent(runId)}/fail`, { method: 'POST', body: JSON.stringify({ owner: who.username, reason }) });
