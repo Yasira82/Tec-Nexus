@@ -6,16 +6,17 @@
 // Invariant #8); Fail triggers the real saga rollback (compensations in reverse).
 // The status shown is the backend's real run state — not a mock.
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { TEC_COLORS } from '@yasser172/tec-ui';
 import {
   isHubNavigation, redirectToHubPayment, createPaymentRecord, createU2APayment,
 } from '@/lib/pi-payment';
+import { paymentPrice } from '@/lib/nexus/price';
 
 type StepStatus = 'PENDING' | 'DONE' | 'BLOCKED_ON_PAYMENT' | 'FAILED' | 'COMPENSATED';
 type RunStatus  = 'PENDING' | 'RUNNING' | 'AWAITING_PAYMENT' | 'COMPLETED' | 'COMPENSATING' | 'COMPENSATED' | 'FAILED';
-interface Step { idx: number; action: string; service: string; is_payment: boolean; status: StepStatus; error: string | null }
-interface Run  { id: string; status: RunStatus; cursor: number; steps: Step[] }
+interface Step { idx: number; action: string; service: string; is_payment: boolean; status: StepStatus; error: string | null; output?: unknown }
+interface Run  { id: string; status: RunStatus; cursor: number; error?: string | null; steps: Step[] }
 
 const STEP_STYLE: Record<StepStatus, { label: string; color: string }> = {
   PENDING:            { label: '•  pending',            color: '#8a8a9a' },
@@ -36,6 +37,10 @@ export function WorkflowRunner({ templateId }: { templateId: string }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr]   = useState<string | null>(null);
   const [restoring, setRestoring] = useState(true);
+  // The run whose payment went through here: until the engine moves it on, paying again
+  // would be a second real payment for the same step.
+  const [paidRunId, setPaidRunId] = useState<string | null>(null);
+  const paying = useRef(false);   // state is a render late for a double tap
 
   // RESTORE an active run on mount so a run is never lost / restarted from scratch —
   // e.g. after a payment round-trip through the Hub, coming back resumes the SAME run
@@ -57,6 +62,7 @@ export function WorkflowRunner({ templateId }: { templateId: string }) {
           const back = new URLSearchParams(window.location.search).get('payment_status');
           if (back === 'success' && active.status === 'AWAITING_PAYMENT') {
             window.history.replaceState({}, '', window.location.pathname);
+            setPaidRunId(active.id);
             void pollUntilResumed(active.id, active.cursor);
           }
         }
@@ -111,10 +117,11 @@ export function WorkflowRunner({ templateId }: { templateId: string }) {
   // Mode 2, tagging the payment with { nexusRunId, nexusStepIdx } so the consumer
   // resumes the run once payment-service confirms completion.
   const pay = async () => {
-    if (!run || busy) return;
+    const amount = run && paymentPrice(run);
+    if (!run || !amount || busy || paying.current) return;
+    paying.current = true;
     const stepIdx = run.cursor;
     const step    = run.steps.find((s) => s.idx === stepIdx);
-    const amount  = 1; // nominal workflow payment (real Pi, via payment-service)
     const memo    = `Nexus workflow: ${step?.action ?? 'payment'}`.slice(0, 90);
     const itemId  = `nexus-run-${run.id}`;
     const link    = { nexusRunId: run.id, nexusStepIdx: stepIdx };
@@ -131,6 +138,7 @@ export function WorkflowRunner({ templateId }: { templateId: string }) {
       if (!internalId) { setErr('Could not start the payment — sign in and try again.'); return; }
       const result = await createU2APayment(amount, memo, link, internalId);
       if (result.success) {
+        setPaidRunId(run.id);
         await pollUntilResumed(run.id, stepIdx);
       } else if (result.status !== 'cancelled') {
         setErr(result.message || 'Payment failed.');
@@ -138,6 +146,7 @@ export function WorkflowRunner({ templateId }: { templateId: string }) {
     } catch {
       setErr('Payment error — try again.');
     } finally {
+      paying.current = false;
       setBusy(false);
     }
   };
@@ -154,6 +163,8 @@ export function WorkflowRunner({ templateId }: { templateId: string }) {
   const canAdvance = run !== null && (run.status === 'PENDING' || run.status === 'RUNNING');
   const canFail    = run !== null && !isTerminal(run.status);
   const awaitingPay = run !== null && run.status === 'AWAITING_PAYMENT';
+  const price       = awaitingPay ? paymentPrice(run) : null;
+  const paid        = awaitingPay && paidRunId === run.id;
 
   return (
     <section style={{
@@ -200,15 +211,21 @@ export function WorkflowRunner({ templateId }: { templateId: string }) {
           </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             {canAdvance  && <button onClick={advance} disabled={busy} style={btn(TEC_COLORS.gold)}>Advance ▸</button>}
-            {awaitingPay && <button onClick={pay}     disabled={busy} style={btn(TEC_COLORS.gold)}>💳 Pay with Pi (1π)</button>}
+            {price !== null && !paid && <button onClick={pay} disabled={busy} style={btn(TEC_COLORS.gold)}>💳 Pay with Pi ({price}π)</button>}
             {canFail     && <button onClick={fail}    disabled={busy} style={ghost}>Simulate failure ↩</button>}
             {isTerminal(run.status) && <button onClick={() => { setRun(null); setErr(null); }} style={ghost}>Reset</button>}
           </div>
           {awaitingPay && (
             <p style={{ fontSize: 11, color: TEC_COLORS.subtext, margin: '8px 0 0', lineHeight: 1.5 }}>
-              Real Pi payment. When it completes, the workflow resumes automatically —
-              Nexus never holds your Pi.
+              {paid
+                ? 'Payment received — waiting for the workflow to continue. Do not pay again; reopen this page in a minute.'
+                : price === null
+                  ? 'The price is not available for this run, so there is nothing to pay. End this run and start a new one.'
+                  : 'Real Pi payment. When it completes, the workflow resumes automatically — Nexus never holds your Pi.'}
             </p>
+          )}
+          {run.status === 'FAILED' && run.error && (
+            <p style={{ fontSize: 12, color: '#EF4444', margin: '8px 0 0', lineHeight: 1.5 }}>{run.error}</p>
           )}
         </>
       )}

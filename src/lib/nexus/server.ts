@@ -22,6 +22,8 @@ export type StepStatus =
 export interface RunStep {
   idx: number; service: string; action: string; is_payment: boolean;
   compensation: string | null; status: StepStatus; error: string | null;
+  /** What the step's service answered, e.g. the `price` the payment step asks for. */
+  output?: Record<string, unknown> | null;
 }
 export interface WorkflowRun {
   id: string; template_id: string; status: RunStatus; cursor: number;
