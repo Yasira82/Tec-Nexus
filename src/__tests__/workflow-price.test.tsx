@@ -29,9 +29,12 @@ const run = (output: unknown, over: Record<string, unknown> = {}) => ({
 });
 const flush = () => act(async () => { await new Promise((r) => setTimeout(r, 0)); });
 
+/** What payment-service knows of this run's payments; null = it cannot answer. */
+let paidWith: { id: string; status: string }[] | null = [];
 async function mount(current: unknown) {
-  vi.stubGlobal('fetch', vi.fn(async (url: string) => new Response(
-    JSON.stringify(String(url).includes('/runs') ? { runs: [current] } : { run: current }), { status: 200 })));
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => String(url).endsWith('/payments')
+    ? new Response(JSON.stringify({ payments: paidWith }), { status: paidWith ? 200 : 503 })
+    : new Response(JSON.stringify(String(url).includes('/runs') ? { runs: [current] } : { run: current }), { status: 200 })));
   render(createElement(WorkflowRunner, { templateId: 'subscription-renewal' }));
   await flush();
 }
@@ -40,6 +43,7 @@ const payButton = () => screen.queryByRole('button', { name: /Pay with Pi/ }) as
 beforeEach(() => {
   vi.clearAllMocks();
   pay.isHubNavigation.mockReturnValue(false);
+  paidWith = [];
   (window as { Pi?: unknown }).Pi = {};
 });
 afterEach(() => {
@@ -94,7 +98,11 @@ describe('one payment per run', () => {
     expect(pay.createPaymentRecord).toHaveBeenCalledTimes(1);
   });
 
-  it('a cancelled payment can be tried again', async () => {
+  it('a cancelled payment can be tried again, though the server still holds it as approved', async () => {
+    pay.createU2APayment.mockImplementationOnce(async () => {
+      paidWith = [{ id: 'pay-1', status: 'approved' }];
+      return { status: 'cancelled', success: false };
+    });
     await mount(run({ price: 10 }));
     fireEvent.click(payButton()!);
     await flush();
@@ -111,6 +119,56 @@ describe('one payment per run', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
     expect(payButton()).toBeNull();
     expect(screen.getByText(/do not pay again/i)).toBeTruthy();
+  });
+
+  it.each([[true], [false]])('paid, then reloaded or opened in another tab, before the run moves: no button, nothing starts (Hub: %s)', async (hub) => {
+    pay.isHubNavigation.mockReturnValue(hub);
+    await mount(run({ price: 10 }));
+    expect(payButton()).not.toBeNull();
+    cleanup();                                       // the page is gone, and with it everything it remembered
+    paidWith = [{ id: 'pay-1', status: 'completed' }];
+    await mount(run({ price: 10 }));
+    expect(payButton()).toBeNull();
+    expect(screen.getByText(/do not pay again/i)).toBeTruthy();
+  });
+
+  it('another tab paid after this one was drawn: the tap starts nothing', async () => {
+    await mount(run({ price: 10 }));
+    paidWith = [{ id: 'pay-9', status: 'completed' }];
+    fireEvent.click(payButton()!);
+    await flush();
+    expect(pay.createPaymentRecord).not.toHaveBeenCalled();
+    expect(payButton()).toBeNull();
+  });
+
+  it('a payment not settled yet: no button; once it is gone, the button is back', async () => {
+    paidWith = [{ id: 'pay-1', status: 'approved' }];
+    await mount(run({ price: 10 }));
+    expect(payButton()).toBeNull();
+    expect(screen.getByText(/still being confirmed/i)).toBeTruthy();
+    paidWith = [];
+    fireEvent.click(screen.getByRole('button', { name: /Check again/ }));
+    await flush();
+    expect(payButton()).not.toBeNull();
+  });
+
+  it('payment-service cannot answer: no button', async () => {
+    paidWith = null;
+    await mount(run({ price: 10 }));
+    expect(payButton()).toBeNull();
+    expect(screen.getByText(/could not check/i)).toBeTruthy();
+  });
+
+  it('an error after approval is not "nothing was paid"', async () => {
+    pay.createU2APayment.mockImplementationOnce(async () => {
+      paidWith = [{ id: 'pay-1', status: 'approved' }];
+      return { status: 'error', success: false, message: 'Complete failed' };
+    });
+    await mount(run({ price: 10 }));
+    fireEvent.click(payButton()!);
+    await flush();
+    expect(payButton()).toBeNull();
+    expect(screen.getByText('Complete failed')).toBeTruthy();
   });
 
   it('back from the Hub after paying: the same', async () => {

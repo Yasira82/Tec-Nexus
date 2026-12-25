@@ -28,6 +28,7 @@ export interface RunStep {
 export interface WorkflowRun {
   id: string; template_id: string; status: RunStatus; cursor: number;
   error: string | null; steps: RunStep[];
+  created_at?: string;
 }
 
 export interface RunResult { ok: boolean; run: WorkflowRun | null; status: number; error?: string }

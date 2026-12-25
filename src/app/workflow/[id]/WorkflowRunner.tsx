@@ -30,6 +30,14 @@ const RUN_LABEL: Record<RunStatus, string> = {
   COMPLETED: 'completed', COMPENSATING: 'rolling back…', COMPENSATED: 'rolled back (no partial state)',
   FAILED: 'failed',
 };
+type PayState = 'checking' | 'clear' | 'paid' | 'pending' | 'unknown';
+const PAY_NOTE: Record<PayState, string> = {
+  checking: 'Checking whether this run was already paid…',
+  clear:    'Real Pi payment. When it completes, the workflow resumes automatically — Nexus never holds your Pi.',
+  paid:     'Payment received — waiting for the workflow to continue. Do not pay again; reopen this page in a minute.',
+  pending:  'A payment for this run is still being confirmed. Do not pay again. If you cancelled it, end this run and start a new one.',
+  unknown:  'We could not check whether this run was already paid, so paying is off for now.',
+};
 const isTerminal = (s: RunStatus) => s === 'COMPLETED' || s === 'COMPENSATED' || s === 'FAILED';
 
 export function WorkflowRunner({ templateId }: { templateId: string }) {
@@ -37,9 +45,11 @@ export function WorkflowRunner({ templateId }: { templateId: string }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr]   = useState<string | null>(null);
   const [restoring, setRestoring] = useState(true);
-  // The run whose payment went through here: until the engine moves it on, paying again
-  // would be a second real payment for the same step.
-  const [paidRunId, setPaidRunId] = useState<string | null>(null);
+  // May this run be paid? Asked of the payment service, never remembered here: a reload or
+  // another tab forgets, and the run itself still says "awaiting" for a while after paying.
+  const [payState, setPayState] = useState<PayState>('checking');
+  const cancelled = useRef(new Set<string>());   // payments Pi itself said were cancelled
+  const returnedPaid = useRef<string | null>(null);   // the Hub said this run was paid
   const paying = useRef(false);   // state is a render late for a double tap
 
   // RESTORE an active run on mount so a run is never lost / restarted from scratch —
@@ -62,7 +72,7 @@ export function WorkflowRunner({ templateId }: { templateId: string }) {
           const back = new URLSearchParams(window.location.search).get('payment_status');
           if (back === 'success' && active.status === 'AWAITING_PAYMENT') {
             window.history.replaceState({}, '', window.location.pathname);
-            setPaidRunId(active.id);
+            returnedPaid.current = active.id;
             void pollUntilResumed(active.id, active.cursor);
           }
         }
@@ -71,6 +81,28 @@ export function WorkflowRunner({ templateId }: { templateId: string }) {
     })();
     return () => { alive = false; };
   }, [templateId]);
+
+  const checkPaid = async (runId: string): Promise<PayState> => {
+    let state: PayState = 'unknown';
+    try {
+      const res  = await fetch(`/api/bff/nexus/run/${runId}/payments`, { cache: 'no-store' });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && Array.isArray(data?.payments)) {
+        const found = (data.payments as { id: string; status: string }[]).filter((p) => !cancelled.current.has(p.id));
+        state = found.some((p) => p.status === 'completed') ? 'paid' : found.length ? 'pending' : 'clear';
+      }
+    } catch { /* unknown: offer no payment */ }
+    if (state !== 'paid' && returnedPaid.current === runId) state = 'paid';
+    setPayState(state);
+    return state;
+  };
+
+  const awaitingId = run?.status === 'AWAITING_PAYMENT' && paymentPrice(run) !== null ? run.id : null;
+  useEffect(() => {
+    if (!awaitingId) return;
+    setPayState('checking');
+    void checkPaid(awaitingId);
+  }, [awaitingId]);
 
   const post = async (url: string, body?: unknown): Promise<Run | null> => {
     setBusy(true); setErr(null);
@@ -128,6 +160,8 @@ export function WorkflowRunner({ templateId }: { templateId: string }) {
 
     setBusy(true); setErr(null);
     try {
+      // Asked again at the tap: the answer on the screen may be from before another tab paid.
+      if (await checkPaid(run.id) !== 'clear') return;
       if (isHubNavigation() || typeof (window as unknown as { Pi?: unknown }).Pi === 'undefined') {
         // Mode 1: carry the run link so the Hub tags the payment → the run resumes on
         // return (the Hub reads nexus_run / nexus_step into the payment metadata).
@@ -138,10 +172,12 @@ export function WorkflowRunner({ templateId }: { templateId: string }) {
       if (!internalId) { setErr('Could not start the payment — sign in and try again.'); return; }
       const result = await createU2APayment(amount, memo, link, internalId);
       if (result.success) {
-        setPaidRunId(run.id);
+        setPayState('paid');
         await pollUntilResumed(run.id, stepIdx);
-      } else if (result.status !== 'cancelled') {
-        setErr(result.message || 'Payment failed.');
+      } else {
+        if (result.status === 'cancelled') cancelled.current.add(internalId);
+        else setErr(result.message || 'Payment failed.');
+        await checkPaid(run.id);   // an error here does not mean no Pi moved
       }
     } catch {
       setErr('Payment error — try again.');
@@ -164,7 +200,6 @@ export function WorkflowRunner({ templateId }: { templateId: string }) {
   const canFail    = run !== null && !isTerminal(run.status);
   const awaitingPay = run !== null && run.status === 'AWAITING_PAYMENT';
   const price       = awaitingPay ? paymentPrice(run) : null;
-  const paid        = awaitingPay && paidRunId === run.id;
 
   return (
     <section style={{
@@ -211,17 +246,16 @@ export function WorkflowRunner({ templateId }: { templateId: string }) {
           </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             {canAdvance  && <button onClick={advance} disabled={busy} style={btn(TEC_COLORS.gold)}>Advance ▸</button>}
-            {price !== null && !paid && <button onClick={pay} disabled={busy} style={btn(TEC_COLORS.gold)}>💳 Pay with Pi ({price}π)</button>}
+            {price !== null && payState === 'clear' && <button onClick={pay} disabled={busy} style={btn(TEC_COLORS.gold)}>💳 Pay with Pi ({price}π)</button>}
+            {price !== null && (payState === 'unknown' || payState === 'pending') && <button onClick={() => void checkPaid(run.id)} disabled={busy} style={ghost}>Check again</button>}
             {canFail     && <button onClick={fail}    disabled={busy} style={ghost}>Simulate failure ↩</button>}
             {isTerminal(run.status) && <button onClick={() => { setRun(null); setErr(null); }} style={ghost}>Reset</button>}
           </div>
           {awaitingPay && (
             <p style={{ fontSize: 11, color: TEC_COLORS.subtext, margin: '8px 0 0', lineHeight: 1.5 }}>
-              {paid
-                ? 'Payment received — waiting for the workflow to continue. Do not pay again; reopen this page in a minute.'
-                : price === null
-                  ? 'The price is not available for this run, so there is nothing to pay. End this run and start a new one.'
-                  : 'Real Pi payment. When it completes, the workflow resumes automatically — Nexus never holds your Pi.'}
+              {price === null
+                ? 'The price is not available for this run, so there is nothing to pay. End this run and start a new one.'
+                : PAY_NOTE[payState]}
             </p>
           )}
           {run.status === 'FAILED' && run.error && (
