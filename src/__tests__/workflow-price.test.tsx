@@ -152,6 +152,40 @@ describe('one payment per run', () => {
     expect(payButton()).not.toBeNull();
   });
 
+  it('a payment just opened elsewhere: no button after a reload, and a tap starts nothing', async () => {
+    await mount(run({ price: 10 }));
+    paidWith = [{ id: 'pay-9', status: 'created' }];
+    fireEvent.click(payButton()!);
+    await flush();
+    expect(pay.createPaymentRecord).not.toHaveBeenCalled();
+    cleanup();
+    await mount(run({ price: 10 }));
+    expect(payButton()).toBeNull();
+  });
+
+  it('two tabs tapped together: a tab that sees the other\'s payment beside its own never opens Pi', async () => {
+    pay.createPaymentRecord.mockImplementationOnce(async () => {
+      paidWith = [{ id: 'pay-1', status: 'created' }, { id: 'pay-2', status: 'created' }];
+      return 'pay-1';
+    });
+    await mount(run({ price: 10 }));
+    fireEvent.click(payButton()!);
+    await flush();
+    expect(pay.createU2APayment).not.toHaveBeenCalled();
+    expect(payButton()).toBeNull();
+  });
+
+  it('its own new payment does not stop it', async () => {
+    pay.createPaymentRecord.mockImplementationOnce(async () => {
+      paidWith = [{ id: 'pay-1', status: 'created' }];
+      return 'pay-1';
+    });
+    await mount(run({ price: 10 }));
+    fireEvent.click(payButton()!);
+    await flush();
+    expect(pay.createU2APayment).toHaveBeenCalledTimes(1);
+  });
+
   it('payment-service cannot answer: no button', async () => {
     paidWith = null;
     await mount(run({ price: 10 }));

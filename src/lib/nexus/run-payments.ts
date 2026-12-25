@@ -5,11 +5,25 @@ import { getRun, type Signed } from '@/lib/nexus/server';
 import { paymentPrice } from '@/lib/nexus/price';
 
 /** A payment that may already have paid this run: Pi moved, or may be about to. */
-export interface RunPayment { id: string; status: 'approved' | 'completed' }
+export interface RunPayment { id: string; status: 'created' | 'approved' | 'completed' }
 
-interface HistoryRow { id?: unknown; status?: unknown; amount?: unknown; source?: unknown }
+interface HistoryRow { id?: unknown; status?: unknown; amount?: unknown; source?: unknown; created_at?: unknown }
 
 const LIMIT = 100;
+
+/**
+ * How long a payment that was opened but not approved still counts. Pi asks for approval
+ * within seconds and the page gives up after 90; past this, a payment left behind (the
+ * wallet never opened) must not keep someone from paying.
+ */
+const OPENING_MS = 180_000;
+
+const mayPay = (p: HistoryRow): boolean => {
+  if (p.status === 'approved' || p.status === 'completed') return true;
+  if (p.status !== 'created') return false;
+  const opened = Date.parse(String(p.created_at));
+  return Number.isNaN(opened) || Date.now() - opened < OPENING_MS;
+};
 
 /**
  * The payments that may already have paid this run, asked of payment-service.
@@ -38,7 +52,7 @@ export async function runPayments(who: Signed, runId: string): Promise<RunPaymen
     const data = (await res.json())?.data as { payments?: HistoryRow[]; pagination?: { hasNext?: boolean } } | undefined;
     if (!Array.isArray(data?.payments) || data.pagination?.hasNext !== false) return null;
     return data.payments
-      .filter((p) => p.source === APP_SOURCE && Number(p.amount) === price && (p.status === 'approved' || p.status === 'completed'))
+      .filter((p) => p.source === APP_SOURCE && Number(p.amount) === price && mayPay(p))
       .map((p) => ({ id: String(p.id), status: p.status as RunPayment['status'] }));
   } catch {
     return null;

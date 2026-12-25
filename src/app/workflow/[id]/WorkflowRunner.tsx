@@ -48,7 +48,7 @@ export function WorkflowRunner({ templateId }: { templateId: string }) {
   // May this run be paid? Asked of the payment service, never remembered here: a reload or
   // another tab forgets, and the run itself still says "awaiting" for a while after paying.
   const [payState, setPayState] = useState<PayState>('checking');
-  const cancelled = useRef(new Set<string>());   // payments Pi itself said were cancelled
+  const ignored = useRef(new Set<string>());   // this page's own open payment, and those Pi said were cancelled
   const returnedPaid = useRef<string | null>(null);   // the Hub said this run was paid
   const paying = useRef(false);   // state is a render late for a double tap
 
@@ -88,7 +88,7 @@ export function WorkflowRunner({ templateId }: { templateId: string }) {
       const res  = await fetch(`/api/bff/nexus/run/${runId}/payments`, { cache: 'no-store' });
       const data = await res.json().catch(() => ({}));
       if (res.ok && Array.isArray(data?.payments)) {
-        const found = (data.payments as { id: string; status: string }[]).filter((p) => !cancelled.current.has(p.id));
+        const found = (data.payments as { id: string; status: string }[]).filter((p) => !ignored.current.has(p.id));
         state = found.some((p) => p.status === 'completed') ? 'paid' : found.length ? 'pending' : 'clear';
       }
     } catch { /* unknown: offer no payment */ }
@@ -170,13 +170,19 @@ export function WorkflowRunner({ templateId }: { templateId: string }) {
       }
       const internalId = await createPaymentRecord(amount, itemId, memo, link);
       if (!internalId) { setErr('Could not start the payment — sign in and try again.'); return; }
+      // Now that this payment is on record, look for another: two tabs tapped together both
+      // passed the first check, but at least one of them sees the other here.
+      ignored.current.add(internalId);
+      if (await checkPaid(run.id) !== 'clear') return;
       const result = await createU2APayment(amount, memo, link, internalId);
       if (result.success) {
         setPayState('paid');
         await pollUntilResumed(run.id, stepIdx);
       } else {
-        if (result.status === 'cancelled') cancelled.current.add(internalId);
-        else setErr(result.message || 'Payment failed.');
+        if (result.status !== 'cancelled') {
+          ignored.current.delete(internalId);
+          setErr(result.message || 'Payment failed.');
+        }
         await checkPaid(run.id);   // an error here does not mean no Pi moved
       }
     } catch {

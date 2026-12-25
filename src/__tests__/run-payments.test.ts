@@ -12,6 +12,7 @@ async function ask(history: unknown, run: unknown = RUN) {
   const res = await GET(request('GET', { token: await tokenFor('alice') }), { params: Promise.resolve({ id: 'r1' }) });
   return { status: res.status, body: await res.json(), gw };
 }
+const ago = (seconds: number) => new Date(Date.now() - seconds * 1000).toISOString();
 const page = (...payments: unknown[]) => ({ payments, pagination: { hasNext: false } });
 
 beforeEach(() => {
@@ -36,11 +37,18 @@ describe('payments that may have paid the run', () => {
     ['another price', row({ amount: '5' })],
     ['cancelled',     row({ status: 'cancelled' })],
     ['failed',        row({ status: 'failed' })],
-    ['never reached Pi', row({ status: 'created' })],
+    ['opened long ago and never approved', row({ status: 'created', created_at: ago(181) })],
   ])('%s does not count', async (_n, payment) => {
     const { status, body } = await ask(page(payment));
     expect(status).toBe(200);
     expect(body.payments).toEqual([]);
+  });
+
+  // It is `created` from the moment the payment opens until Pi asks for approval: another
+  // tab may be about to pay it.
+  it.each([[ago(0)], [ago(170)], [undefined], ['not a date']])('opened just now, or no telling when (%s): counts as created', async (created_at) => {
+    const { body } = await ask(page(row({ status: 'created', created_at })));
+    expect(body.payments).toEqual([{ id: 'p1', status: 'created' }]);
   });
 
   it.each<[string, unknown, unknown]>([
